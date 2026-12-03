@@ -1748,6 +1748,14 @@ class WebPlayer extends PlatformPlayer {
             xhrSetup: media.httpHeaders != null
                 ? setHlsHTTPHeaders.toJS as XHRSetupCallback
                 : null,
+            // [Media.start] as the position hls.js *begins loading* at. A seek
+            // once the metadata is in comes too late: by then the first
+            // fragment of the playlist has been requested, and a server that
+            // transcodes on demand has started encoding from the beginning
+            // for a viewer who resumes an hour in.
+            startPosition: media.start != null
+                ? media.start!.inMilliseconds / 1000.0
+                : -1,
           ),
         );
 
@@ -1779,10 +1787,11 @@ class WebPlayer extends PlatformPlayer {
         element.src = src;
       }
 
-      // Explicitly seek to start once metadata is available. This is needed
-      // for HLS (where #t= fragment is not applied) and as a reliable
-      // fallback for other sources where the fragment may be ignored.
-      if (media.start != null) {
+      // Explicitly seek to start once metadata is available: a fallback for
+      // sources where the #t= fragment is ignored. Not for HLS, which got its
+      // start position above — hls.js sets currentTime itself once the
+      // fragment at that position is buffered.
+      if (media.start != null && !_isHLS(media.uri)) {
         final target = media.start!.inMilliseconds / 1000.0;
         _startSeekSubscription = element.onLoadedMetadata.listen((_) {
           element.currentTime = target;

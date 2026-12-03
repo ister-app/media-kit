@@ -94,6 +94,10 @@ extension on XHRSetupCallback {
 class HlsOptions {
   external factory HlsOptions({
     XHRSetupCallback? xhrSetup,
+
+    /// Seconds; hls.js loads the fragment holding this position first and
+    /// starts playback there. -1 is its default ("start of the playlist").
+    double startPosition,
   });
 }
 

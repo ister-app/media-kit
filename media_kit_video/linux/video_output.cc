@@ -99,6 +99,28 @@ typedef struct {
   guint32 height;
 } BufferSlot;
 
+/* What happened to the frames mpv rendered, per reporting window. Answers
+ * "does every frame reach the screen, and how evenly": a frame that is
+ * |replaced| was rendered but overwritten in the mailbox before Flutter's
+ * raster thread picked it up, so it was never shown. */
+typedef struct {
+  gint64 window_started_at;
+  guint rendered;  /* published by the render thread */
+  guint shown;     /* picked up by the raster thread */
+  guint replaced;  /* overwritten before being picked up */
+  gint64 last_shown_at;
+  gint64 wait_sum; /* render -> pick-up, microseconds */
+  gint64 wait_max;
+  gint64 interval_min; /* between consecutive pick-ups, microseconds */
+  gint64 interval_max;
+  gint64 interval_sum;
+  guint intervals;
+  gint64 render_sum; /* mpv_render_context_render + GPU fence */
+  gint64 render_max;
+} FrameStats;
+
+#define VIDEO_OUTPUT_STATS_WINDOW_US (5 * G_USEC_PER_SEC)
+
 struct _VideoOutput {
   GObject parent_instance;
   TextureGL* texture_gl;
@@ -146,6 +168,12 @@ struct _VideoOutput {
   gint64 cached_dh;
   gint64 cached_rotate;
   gboolean dims_valid; /* FALSE = cache must be refreshed from mpv */
+
+  /* ---- Frame pacing statistics (MEDIA_KIT_VIDEO_STATS=1) ----
+   * All under |buffer_mutex|. */
+  gboolean stats_enabled;
+  FrameStats stats;
+  gint64 slot_published_at[VIDEO_OUTPUT_BUFFER_COUNT];
 };
 
 G_DEFINE_TYPE(VideoOutput, video_output, G_TYPE_OBJECT)
@@ -171,6 +199,68 @@ static void buffer_slot_destroy(VideoOutput* self, BufferSlot* slot) {
   }
   slot->width = 0;
   slot->height = 0;
+}
+
+/* Render thread, |buffer_mutex| held, before |ready_slot| is replaced. */
+static void video_output_stats_published(VideoOutput* self,
+                                         gint slot_index,
+                                         gint64 render_started_at,
+                                         gint32 width,
+                                         gint32 height) {
+  FrameStats* stats = &self->stats;
+  gint64 now = g_get_monotonic_time();
+  if (stats->window_started_at == 0) {
+    stats->window_started_at = now;
+  }
+  stats->rendered++;
+  if (self->ready_slot >= 0) {
+    stats->replaced++;
+  }
+  gint64 render_time = now - render_started_at;
+  stats->render_sum += render_time;
+  stats->render_max = MAX(stats->render_max, render_time);
+  self->slot_published_at[slot_index] = now;
+
+  gint64 elapsed = now - stats->window_started_at;
+  if (elapsed < VIDEO_OUTPUT_STATS_WINDOW_US) {
+    return;
+  }
+  g_printerr(
+      "media_kit: video stats %.1fs %dx%d: rendered=%u shown=%u replaced=%u "
+      "| render ms avg=%.1f max=%.1f | wait ms avg=%.1f max=%.1f "
+      "| interval ms min=%.1f avg=%.1f max=%.1f\n",
+      elapsed / 1e6, width, height, stats->rendered, stats->shown,
+      stats->replaced,
+      stats->rendered ? stats->render_sum / 1e3 / stats->rendered : 0.0,
+      stats->render_max / 1e3,
+      stats->shown ? stats->wait_sum / 1e3 / stats->shown : 0.0,
+      stats->wait_max / 1e3,
+      stats->intervals ? stats->interval_min / 1e3 : 0.0,
+      stats->intervals ? stats->interval_sum / 1e3 / stats->intervals : 0.0,
+      stats->interval_max / 1e3);
+  gint64 last_shown_at = stats->last_shown_at;
+  *stats = FrameStats{};
+  stats->window_started_at = now;
+  stats->last_shown_at = last_shown_at;
+}
+
+/* Raster thread, |buffer_mutex| held, when the mailbox frame is taken. */
+static void video_output_stats_shown(VideoOutput* self, gint slot_index) {
+  FrameStats* stats = &self->stats;
+  gint64 now = g_get_monotonic_time();
+  stats->shown++;
+  gint64 wait = now - self->slot_published_at[slot_index];
+  stats->wait_sum += wait;
+  stats->wait_max = MAX(stats->wait_max, wait);
+  if (stats->last_shown_at != 0) {
+    gint64 interval = now - stats->last_shown_at;
+    stats->interval_min =
+        stats->intervals ? MIN(stats->interval_min, interval) : interval;
+    stats->interval_max = MAX(stats->interval_max, interval);
+    stats->interval_sum += interval;
+    stats->intervals++;
+  }
+  stats->last_shown_at = now;
 }
 
 static gpointer render_thread_func(gpointer data) {
@@ -273,6 +363,8 @@ static gpointer render_thread_func(gpointer data) {
           {MPV_RENDER_PARAM_FLIP_Y, &flip_y},
           {MPV_RENDER_PARAM_INVALID, NULL},
       };
+      gint64 render_started_at =
+          self->stats_enabled ? g_get_monotonic_time() : 0;
       mpv_render_context_render(self->render_context, params);
 
       // Wait for the GPU to finish rendering before swapping. A fence sync
@@ -297,6 +389,10 @@ static gpointer render_thread_func(gpointer data) {
       // frame simply becomes free again — the raster thread always gets the
       // newest frame.
       g_mutex_lock(&self->buffer_mutex);
+      if (self->stats_enabled) {
+        video_output_stats_published(self, slot_index, render_started_at, w,
+                                     h);
+      }
       self->ready_slot = slot_index;
       g_mutex_unlock(&self->buffer_mutex);
 
@@ -470,6 +566,14 @@ static void video_output_init(VideoOutput* self) {
   }
   self->display_slot = -1;
   self->ready_slot = -1;
+
+  // Frame pacing statistics.
+  self->stats_enabled =
+      g_strcmp0(g_getenv("MEDIA_KIT_VIDEO_STATS"), "1") == 0;
+  self->stats = FrameStats{};
+  for (gint i = 0; i < VIDEO_OUTPUT_BUFFER_COUNT; i++) {
+    self->slot_published_at[i] = 0;
+  }
 
   // Dimensions cache.
   g_mutex_init(&self->dims_mutex);
@@ -775,8 +879,17 @@ void video_output_set_texture_update_callback(
 
 void video_output_set_size(VideoOutput* self, gint64 width, gint64 height) {
   if (self->texture_gl) {
+    gboolean changed = self->width != width || self->height != height;
     self->width = width;
     self->height = height;
+    // mpv only asks for a redraw when it has a new frame. Without this a
+    // paused video keeps its old-size frame until playback resumes.
+    if (changed && self->render_thread != NULL) {
+      g_mutex_lock(&self->render_mutex);
+      self->render_requested = TRUE;
+      g_cond_signal(&self->render_cond);
+      g_mutex_unlock(&self->render_mutex);
+    }
   }
   if (self->texture_sw) {
     self->width = CLAMP(width, 0, SW_RENDERING_MAX_WIDTH);
@@ -925,6 +1038,9 @@ gboolean video_output_bind_display_image(VideoOutput* self,
     // being claimed and being attached to Flutter's texture.
     self->display_slot = self->ready_slot;
     self->ready_slot = -1;
+    if (self->stats_enabled) {
+      video_output_stats_shown(self, self->display_slot);
+    }
     BufferSlot* slot = &self->buffers[self->display_slot];
     glBindTexture(GL_TEXTURE_2D, texture_name);
     glEGLImageTargetTexture2DOES(GL_TEXTURE_2D,

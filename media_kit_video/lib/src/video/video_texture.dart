@@ -153,6 +153,32 @@ class VideoState extends State<Video> with WidgetsBindingObserver {
   late bool _visible = (_width ?? 0) > 0 && (_height ?? 0) > 0;
 
   bool _pauseDueToPauseUponEnteringBackgroundMode = false;
+
+  /// The box this widget shows the video in, in physical pixels, and the fit
+  /// it uses — what [PlatformVideoController.setViewport] is told.
+  Size? _viewportSize;
+  BoxFit _viewportFit = BoxFit.contain;
+
+  /// Remembers the viewport seen during layout and reports it once the frame
+  /// is done (the controller may answer by resizing the output, which must
+  /// not happen mid-build).
+  void _noteViewport(Size size, BoxFit fit) {
+    if (_viewportSize == size && _viewportFit == fit) return;
+    _viewportSize = size;
+    _viewportFit = fit;
+    WidgetsBinding.instance.addPostFrameCallback((_) => _reportViewport());
+  }
+
+  /// Also the listener on the controller's notifier: the platform controller
+  /// is created asynchronously and may arrive after the first layout.
+  void _reportViewport() {
+    if (!mounted) return;
+    final size = _viewportSize;
+    if (size == null) return;
+    widget.controller.notifier.value
+        ?.setViewport(this, size, fit: _viewportFit);
+  }
+
   // Public API:
   bool isFullscreen() {
     return media_kit_video_controls.isFullscreen(_contextNotifier.value!);
@@ -303,6 +329,7 @@ class VideoState extends State<Video> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    widget.controller.notifier.addListener(_reportViewport);
     // --------------------------------------------------
     // Do not show the video frame until width & height are available.
     // Since [ValueNotifier<Rect?>] inside [VideoController] only gets updated by the render loop (i.e. it will not fire when video's width & height are not available etc.), it's important to handle this separately here.
@@ -354,6 +381,8 @@ class VideoState extends State<Video> with WidgetsBindingObserver {
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    widget.controller.notifier.removeListener(_reportViewport);
+    widget.controller.notifier.value?.setViewport(this, null);
     _wakelock.disable();
     for (final subscription in _subscriptions) {
       subscription.cancel();
@@ -386,7 +415,14 @@ class VideoState extends State<Video> with WidgetsBindingObserver {
             child: Stack(
               fit: StackFit.expand,
               children: [
-                ClipRect(
+                LayoutBuilder(
+                  builder: (context, constraints) {
+                    _noteViewport(
+                      constraints.biggest *
+                          MediaQuery.devicePixelRatioOf(context),
+                      videoViewParameters.fit,
+                    );
+                    return ClipRect(
                   child: FittedBox(
                     fit: videoViewParameters.fit,
                     alignment: videoViewParameters.alignment,
@@ -446,6 +482,8 @@ class VideoState extends State<Video> with WidgetsBindingObserver {
                             ),
                     ),
                   ),
+                );
+                  },
                 ),
                 if (videoViewParameters.subtitleViewConfiguration.visible &&
                     !(widget.controller.player.platform?.configuration.libass ??

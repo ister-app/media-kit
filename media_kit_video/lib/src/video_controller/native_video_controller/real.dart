@@ -9,11 +9,13 @@ import 'dart:convert';
 import 'dart:collection';
 import 'package:flutter/services.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/painting.dart';
 import 'package:synchronized/synchronized.dart';
 
 import 'package:media_kit/media_kit.dart';
 
 import 'package:media_kit_video/src/utils/query_decoders.dart';
+import 'package:media_kit_video/src/video_controller/output_size.dart';
 import 'package:media_kit_video/src/video_controller/platform_video_controller.dart';
 
 /// {@template native_video_controller}
@@ -47,6 +49,18 @@ class NativeVideoController extends PlatformVideoController {
 
   /// Height of the video (from [VideoParams]).
   int? videoParamsHeight;
+
+  /// The size last handed to the native video output, so the same one is not
+  /// pushed twice.
+  int? _pushedWidth;
+  int? _pushedHeight;
+
+  /// The [Video] widgets showing this output, with their box in physical
+  /// pixels and their [BoxFit]. See [setViewport].
+  final _viewports = <Object, (Size, BoxFit)>{};
+
+  /// Collapses the stream of sizes a window resize produces into one push.
+  Timer? _viewportDebounce;
 
   /// [Lock] used to synchronize [onLoadHooks], [onUnloadHooks] & [subscription].
   final lock = Lock();
@@ -104,8 +118,6 @@ class NativeVideoController extends PlatformVideoController {
           return;
         }
 
-        final int handle = await player.handle;
-
         final int width;
         final int height;
         if (rotate == 0 || rotate == 180) {
@@ -117,23 +129,74 @@ class NativeVideoController extends PlatformVideoController {
           height = dw!;
         }
 
-        if (videoParamsWidth == width && videoParamsHeight == height) {
-          return;
-        }
-
         videoParamsWidth = width;
         videoParamsHeight = height;
 
-        await _channel.invokeMethod(
-          'VideoOutputManager.SetSize',
-          {
-            'handle': handle.toString(),
-            'width': width.toString(),
-            'height': height.toString(),
-          },
-        );
+        await _pushOutputSize();
       });
 
+  /// The size the native output should have for the current video: the
+  /// video's own, or — with [VideoControllerConfiguration.fitOutputToWidget]
+  /// — the size the largest [Video] widget shows it at.
+  (int, int)? _targetOutputSize() {
+    final videoWidth = videoParamsWidth;
+    final videoHeight = videoParamsHeight;
+    if (videoWidth == null || videoHeight == null) return null;
+    if (!configuration.fitOutputToWidget || _viewports.isEmpty) {
+      return (videoWidth, videoHeight);
+    }
+    // Several widgets can show one output (the embedded view and its
+    // fullscreen copy): render for the largest, the others scale down.
+    final (size, fit) = _viewports.values.reduce(
+      (a, b) => a.$1.width * a.$1.height >= b.$1.width * b.$1.height ? a : b,
+    );
+    return fittedOutputSize(
+      videoWidth: videoWidth,
+      videoHeight: videoHeight,
+      viewportWidth: size.width,
+      viewportHeight: size.height,
+      fit: fit,
+    );
+  }
+
+  /// Hands [_targetOutputSize] to the native side when it changed. Must run
+  /// inside [lock]. A fixed size from [setSize] stays in charge.
+  Future<void> _pushOutputSize() async {
+    if (width != null && height != null) return;
+    final target = _targetOutputSize();
+    if (target == null) return;
+    final (targetWidth, targetHeight) = target;
+    if (_pushedWidth == targetWidth && _pushedHeight == targetHeight) return;
+    _pushedWidth = targetWidth;
+    _pushedHeight = targetHeight;
+    final int handle = await player.handle;
+    await _channel.invokeMethod(
+      'VideoOutputManager.SetSize',
+      {
+        'handle': handle.toString(),
+        'width': targetWidth.toString(),
+        'height': targetHeight.toString(),
+      },
+    );
+  }
+
+  @override
+  void setViewport(Object owner, Size? size, {BoxFit fit = BoxFit.contain}) {
+    if (!configuration.fitOutputToWidget) return;
+    if (size == null) {
+      if (_viewports.remove(owner) == null) return;
+    } else {
+      if (_viewports[owner] == (size, fit)) return;
+      _viewports[owner] = (size, fit);
+    }
+    // Dragging a window edge reports a new size every frame; each one would
+    // rebuild the output's buffers. Wait for the size to settle.
+    _viewportDebounce?.cancel();
+    _viewportDebounce = Timer(
+      const Duration(milliseconds: 150),
+      () => lock.synchronized(_pushOutputSize),
+    );
+  }
 
   /// Reads `dw`/`dh`/`rotate` from `video-out-params` in a *single* property
   /// fetch, which mpv answers with the whole node as JSON.
@@ -307,6 +370,8 @@ class NativeVideoController extends PlatformVideoController {
     if (width != null && height != null) {
       this.width = width;
       this.height = height;
+      _pushedWidth = width;
+      _pushedHeight = height;
       await _channel.invokeMethod(
         'VideoOutputManager.SetSize',
         {
@@ -318,20 +383,27 @@ class NativeVideoController extends PlatformVideoController {
     } else {
       this.width = null;
       this.height = null;
-      await _channel.invokeMethod(
-        'VideoOutputManager.SetSize',
-        {
-          'handle': handle.toString(),
-          'width': videoParamsWidth?.toString() ?? 'null',
-          'height': videoParamsHeight?.toString() ?? 'null',
-        },
-      );
+      _pushedWidth = null;
+      _pushedHeight = null;
+      if (_targetOutputSize() != null) {
+        await lock.synchronized(_pushOutputSize);
+      } else {
+        await _channel.invokeMethod(
+          'VideoOutputManager.SetSize',
+          {
+            'handle': handle.toString(),
+            'width': 'null',
+            'height': 'null',
+          },
+        );
+      }
     }
   }
 
   /// Disposes the instance. Releases allocated resources back to the system.
   Future<void> _dispose() async {
     super.dispose();
+    _viewportDebounce?.cancel();
     await videoParamsSubscription?.cancel();
     for (final property in _observedOutParams) {
       try {

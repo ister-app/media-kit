@@ -45,6 +45,20 @@ pub-cache git mirror can otherwise serve a stale checkout.
 - Every surface resize re-initializes `--vo` and, with it, the decoder. Treat a resize as
   expensive and only do it on a real, verified size change.
 
+### Linux output: size and pacing
+
+- `VideoControllerConfiguration.fitOutputToWidget` renders the output at the size the `Video`
+  widget shows it at (the widget reports its physical box through
+  `PlatformVideoController.setViewport`; `output_size.dart` is the pure calculation, with tests).
+  mpv then scales with `--scale`/`--dscale` and Flutter places the texture one to one. Off, the
+  output has the video's own size and Flutter scales it with a bilinear tap. A fixed `setSize`
+  still wins. Only the Linux output has been tried with it.
+- `MEDIA_KIT_VIDEO_STATS=1` prints, every 5 s, how many frames mpv rendered, how many Flutter's
+  raster thread picked up, how many were replaced in the mailbox before that (= never shown), and
+  the wait and interval between pick-ups. On Wayland with Flutter 3.50 a 24 fps file gives
+  `rendered=120 shown=120 replaced=0` with 33/50 ms intervals — the texture hand-over costs about
+  11 ms and no frames. Measure with this before suspecting the texture path.
+
 ## Package Structure
 
 - **`media_kit/`** — Core player library (pure Dart + FFI). The primary package most changes will touch.

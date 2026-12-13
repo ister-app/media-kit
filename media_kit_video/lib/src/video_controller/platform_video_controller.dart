@@ -51,6 +51,14 @@ abstract class PlatformVideoController {
     int? height,
   });
 
+  /// Tells the controller how large a [Video] widget shows this output: its
+  /// box in **physical** pixels and the [BoxFit] it lays the video out with.
+  /// [owner] identifies the widget; a null [size] withdraws it.
+  ///
+  /// Only acted upon with [VideoControllerConfiguration.fitOutputToWidget],
+  /// and only by the implementations that can render at an arbitrary size.
+  void setViewport(Object owner, Size? size, {BoxFit fit = BoxFit.contain}) {}
+
   /// A [Future] that completes when the first video frame has been rendered.
   Future<void> get waitUntilFirstFrameRendered =>
       waitUntilFirstFrameRenderedCompleter.future;
@@ -121,6 +129,18 @@ class VideoControllerConfiguration {
   /// * [vo] != gpu : `false`
   final bool? androidAttachSurfaceAfterVideoParameters;
 
+  /// Whether the video output is rendered at the size the [Video] widget
+  /// shows it at, instead of at the video's own size.
+  ///
+  /// With this on, mpv does the scaling (with `--scale`/`--dscale`) and
+  /// Flutter places the result one to one; with it off, mpv renders the
+  /// video at its native size and Flutter scales the texture with a
+  /// bilinear tap. Ignored when a fixed [width] & [height] is given, and by
+  /// the Android and web controllers.
+  ///
+  /// Default: `false`
+  final bool fitOutputToWidget;
+
   /// {@macro video_controller_configuration}
   const VideoControllerConfiguration({
     this.vo,
@@ -130,6 +150,7 @@ class VideoControllerConfiguration {
     this.scale = 1.0,
     this.enableHardwareAcceleration = true,
     this.androidAttachSurfaceAfterVideoParameters,
+    this.fitOutputToWidget = false,
   });
 
   /// Returns a copy of this class with the given fields replaced by the new values.
@@ -141,6 +162,7 @@ class VideoControllerConfiguration {
     int? height,
     bool? enableHardwareAcceleration,
     bool? androidAttachSurfaceAfterVideoParameters,
+    bool? fitOutputToWidget,
   }) =>
       VideoControllerConfiguration(
         vo: vo ?? this.vo,
@@ -153,5 +175,6 @@ class VideoControllerConfiguration {
         androidAttachSurfaceAfterVideoParameters:
             androidAttachSurfaceAfterVideoParameters ??
                 this.androidAttachSurfaceAfterVideoParameters,
+        fitOutputToWidget: fitOutputToWidget ?? this.fitOutputToWidget,
       );
 }
